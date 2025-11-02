@@ -395,7 +395,7 @@ class FonBetParser:
 
         print(f"\n✅ Парсинг завершен. Обработано событий: {len(self.data)}")
 
-    def save_to_csv(self, filename="fon_bet_data.csv"):
+    def save_to_csv(self, filename="fon_bet_data2.csv"):
         """Сохранение данных в CSV файл"""
         if not self.data:
             print("❌ Нет данных для сохранения")

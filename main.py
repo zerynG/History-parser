@@ -47,7 +47,7 @@ def main():
             parser.display_parsed_data()
 
             # Сохраняем в CSV
-            csv_filename = input("💾 Введите имя CSV файла (по умолчанию fon_bet_data.csv): ") or "fon_bet_data.csv"
+            csv_filename = input("💾 Введите имя CSV файла (по умолчанию fon_bet_data2.csv): ") or "fon_bet_data2.csv"
             parser.save_to_csv(csv_filename)
 
             print("\n✅ Парсинг завершен успешно!")

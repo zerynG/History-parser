@@ -13,48 +13,157 @@ from datetime import datetime
 class FonBetParser:
     def __init__(self, driver, max_events=15):
         self.driver = driver
-        self.wait = WebDriverWait(driver, 10)
+        self.wait = WebDriverWait(driver, 20)
         self.max_events = max_events
         self.parsed_events = set()
         self.data = []
+        self.retry_attempts = 3
+        self.retry_delay = 2
 
-    def get_coupon_numbers_from_page(self):
-        """Получает все номера купонов со страницы без работы с элементами"""
+    def scroll_to_top(self):
+        """Прокрутка на самый верх"""
+        try:
+            scroll_block = self.driver.find_element(By.CSS_SELECTOR,
+                                                    'div.scroll-area__view-port__default--J1yYl._vertical-overflow--MM_JO')
+            self.driver.execute_script("arguments[0].scrollTop = 0;", scroll_block)
+            time.sleep(3)
+            print("✅ Прокрутка на верх завершена")
+        except Exception as e:
+            print(f"❌ Ошибка при прокрутке на верх: {e}")
+
+    def get_visible_coupon_numbers(self):
+        """Получает только видимые номера купонов в данный момент"""
         try:
             script = """
             var coupons = [];
-            var elements = document.querySelectorAll('div.row--ybiPS .cellCouponNumber--K_lV2 span');
-            for (var i = 0; i < elements.length; i++) {
-                coupons.push(elements[i].textContent.trim());
+            var virtualList = document.querySelector('div.virtual-list--FMDYy');
+            if (!virtualList) return [];
+
+            // Получаем видимую область
+            var scrollContainer = document.querySelector('div.scroll-area__view-port__default--J1yYl._vertical-overflow--MM_JO');
+            if (!scrollContainer) return [];
+
+            var containerRect = scrollContainer.getBoundingClientRect();
+            var containerTop = containerRect.top;
+            var containerBottom = containerRect.bottom;
+
+            var childDivs = virtualList.querySelectorAll('div[style*="top"]');
+
+            for (var i = 0; i < childDivs.length; i++) {
+                var div = childDivs[i];
+                // Пропускаем sticky даты
+                if (div.querySelector('.stickyDate--C07hV')) continue;
+
+                var divRect = div.getBoundingClientRect();
+                var divTop = divRect.top;
+                var divBottom = divRect.bottom;
+
+                // Проверяем, находится ли элемент в видимой области
+                if (divTop >= containerTop && divBottom <= containerBottom) {
+                    var couponElement = div.querySelector('.cellCouponNumber--K_lV2 span');
+                    if (couponElement && couponElement.textContent.trim()) {
+                        coupons.push(couponElement.textContent.trim());
+                    }
+                }
             }
             return coupons;
             """
             coupon_numbers = self.driver.execute_script(script)
-            print(f"Найдено номеров купонов на странице: {len(coupon_numbers)}")
+            print(f"👀 Видимых номеров купонов: {len(coupon_numbers)}")
             return coupon_numbers
         except Exception as e:
-            print(f"Ошибка при получении номеров купонов: {e}")
+            print(f"❌ Ошибка при получении видимых номеров купонов: {e}")
             return []
 
-    def get_main_info_by_coupon(self, coupon_number):
-        """Получает основную информацию о ставке по номеру купона используя JavaScript"""
+    def scroll_step_by_step(self, step_pixels=300):
+        """Прокручивает пошагово и возвращает новые видимые элементы"""
+        try:
+            script = f"""
+            var scrollBlock = document.querySelector('div.scroll-area__view-port__default--J1yYl._vertical-overflow--MM_JO');
+            if (!scrollBlock) return false;
+
+            var currentScroll = scrollBlock.scrollTop;
+            scrollBlock.scrollTop = currentScroll + {step_pixels};
+            return true;
+            """
+
+            result = self.driver.execute_script(script)
+            time.sleep(2)  # Ждем обновления виртуального списка
+            return result
+        except Exception as e:
+            print(f"❌ Ошибка при пошаговой прокрутке: {e}")
+            return False
+
+    def parse_visible_bets(self):
+        """Парсит все видимые в данный момент ставки"""
+        visible_coupons = self.get_visible_coupon_numbers()
+        parsed_in_batch = 0
+
+        for coupon_number in visible_coupons:
+            if coupon_number in self.parsed_events:
+                continue
+
+            print(f"🎯 Парсим видимую ставку: {coupon_number}")
+
+            try:
+                # Получаем информацию о ставке
+                bet_info = self.get_bet_info_by_coupon(coupon_number)
+                if not bet_info:
+                    continue
+
+                # Пропускаем "Не рассчитано"
+                if "Не рассчитано" in bet_info.get('result', ''):
+                    print(f"⏳ Пропускаем - не рассчитано: {coupon_number}")
+                    self.parsed_events.add(coupon_number)
+                    continue
+
+                # Пытаемся получить детали
+                detail_info = None
+                if self.expand_bet(coupon_number):
+                    detail_info = self.get_expanded_details()
+                    self.close_all_expanded_bets()
+
+                # Сохраняем данные
+                if detail_info:
+                    combined_info = {**bet_info, **detail_info, 'expanded': True}
+                else:
+                    combined_info = {**bet_info, 'expanded': False}
+
+                self.data.append(combined_info)
+                self.parsed_events.add(coupon_number)
+                parsed_in_batch += 1
+
+                print(f"✅ Спарсено: {coupon_number} (всего: {len(self.data)})")
+
+            except Exception as e:
+                print(f"❌ Ошибка при парсинге {coupon_number}: {e}")
+                continue
+
+        return parsed_in_batch
+
+    def get_bet_info_by_coupon(self, coupon_number):
+        """Получает информацию о ставке по номеру купона"""
         try:
             script = f"""
             var coupon = "{coupon_number}";
-            var rows = document.querySelectorAll('div.row--ybiPS');
+            var virtualList = document.querySelector('div.virtual-list--FMDYy');
+            if (!virtualList) return null;
 
-            for (var i = 0; i < rows.length; i++) {{
-                var row = rows[i];
-                var couponElement = row.querySelector('.cellCouponNumber--K_lV2 span');
+            var childDivs = virtualList.querySelectorAll('div[style*="top"]');
+            for (var i = 0; i < childDivs.length; i++) {{
+                var div = childDivs[i];
+                if (div.querySelector('.stickyDate--C07hV')) continue;
+
+                var couponElement = div.querySelector('.cellCouponNumber--K_lV2 span');
                 if (couponElement && couponElement.textContent.trim() === coupon) {{
-                    var timeElem = row.querySelector('.cellDateTime--aAcVV');
-                    var typeElem = row.querySelector('.cellPariType--NT1UE .text--Y2SFL');
-                    var descElem = row.querySelector('.cellDescription--qMVcZ .text--Y2SFL');
-                    var factorElem = row.querySelector('.cellFactor--EzOlj span');
-                    var resultElem = row.querySelector('.cellResult--RBrFe');
-                    var sumElem = row.querySelector('.cellSum--xyTuh');
+                    var timeElem = div.querySelector('.cellDateTime--aAcVV');
+                    var typeElem = div.querySelector('.cellPariType--NT1UE .text--Y2SFL');
+                    var descElem = div.querySelector('.cellDescription--qMVcZ .text--Y2SFL');
+                    var factorElem = div.querySelector('.cellFactor--EzOlj span');
+                    var resultElem = div.querySelector('.cellResult--RBrFe');
+                    var sumElem = div.querySelector('.cellSum--xyTuh');
 
-                    // Правильно извлекаем сумму ставки и выигрыш
+                    // Извлекаем сумму ставки и выигрыш
                     var stakeAmount = '';
                     var winAmount = '';
 
@@ -67,11 +176,12 @@ class FonBetParser:
                         }}
 
                         if (primaryRow) {{
-                            // Берем текст из primaryRow, исключая grayed элемент
                             var primaryText = primaryRow.textContent.trim();
                             if (grayedElement) {{
                                 primaryText = primaryText.replace(grayedElement.textContent.trim(), '').trim();
                             }}
+                            // Убираем стрелку и лишние пробелы
+                            primaryText = primaryText.replace(/\\\\s+/g, ' ').trim();
                             winAmount = primaryText;
                         }}
                     }}
@@ -95,21 +205,25 @@ class FonBetParser:
             return main_info
 
         except Exception as e:
-            print(f"Ошибка при получении основной информации для {coupon_number}: {e}")
+            print(f"❌ Ошибка при получении информации для {coupon_number}: {e}")
             return None
 
-    def expand_bet_by_coupon(self, coupon_number):
-        """Разворачивает ставку по номеру купона используя JavaScript"""
+    def expand_bet(self, coupon_number):
+        """Разворачивает ставку"""
         try:
             script = f"""
             var coupon = "{coupon_number}";
-            var rows = document.querySelectorAll('div.row--ybiPS');
+            var virtualList = document.querySelector('div.virtual-list--FMDYy');
+            if (!virtualList) return false;
 
-            for (var i = 0; i < rows.length; i++) {{
-                var row = rows[i];
-                var couponElement = row.querySelector('.cellCouponNumber--K_lV2 span');
+            var childDivs = virtualList.querySelectorAll('div[style*="top"]');
+            for (var i = 0; i < childDivs.length; i++) {{
+                var div = childDivs[i];
+                if (div.querySelector('.stickyDate--C07hV')) continue;
+
+                var couponElement = div.querySelector('.cellCouponNumber--K_lV2 span');
                 if (couponElement && couponElement.textContent.trim() === coupon) {{
-                    var expander = row.querySelector('.expander--R_AYG');
+                    var expander = div.querySelector('.expander--R_AYG');
                     if (expander) {{
                         expander.click();
                         return true;
@@ -124,7 +238,7 @@ class FonBetParser:
             return result
 
         except Exception as e:
-            print(f"Ошибка при разворачивании ставки {coupon_number}: {e}")
+            print(f"❌ Ошибка при разворачивании ставки {coupon_number}: {e}")
             return False
 
     def get_expanded_details(self):
@@ -155,7 +269,7 @@ class FonBetParser:
             return details
 
         except Exception as e:
-            print(f"Ошибка при получении деталей: {e}")
+            print(f"❌ Ошибка при получении деталей: {e}")
             return None
 
     def close_all_expanded_bets(self):
@@ -163,34 +277,25 @@ class FonBetParser:
         try:
             script = """
             var expandedBets = document.querySelectorAll('div.row--ybiPS._expanded--nyYLU');
+            var closedCount = 0;
             for (var i = 0; i < expandedBets.length; i++) {
                 var expander = expandedBets[i].querySelector('.expander--R_AYG');
                 if (expander) {
                     expander.click();
+                    closedCount++;
                 }
             }
-            return expandedBets.length;
+            return closedCount;
             """
             closed_count = self.driver.execute_script(script)
             time.sleep(0.5)
             return closed_count > 0
         except Exception as e:
-            print(f"Ошибка при закрытии ставок: {e}")
+            print(f"❌ Ошибка при закрытии ставок: {e}")
             return False
 
-    def scroll_to_top(self):
-        """Прокрутка на самый верх"""
-        try:
-            scroll_block = self.driver.find_element(By.CSS_SELECTOR,
-                                                    'div.scroll-area__view-port__default--J1yYl._vertical-overflow--MM_JO')
-            self.driver.execute_script("arguments[0].scrollTop = 0;", scroll_block)
-            time.sleep(2)
-            print("✅ Прокрутка на верх завершена")
-        except Exception as e:
-            print(f"❌ Ошибка при прокрутке на верх: {e}")
-
-    def load_more_events(self):
-        """Загрузка дополнительных событий через прокрутку"""
+    def check_if_more_events_available(self):
+        """Проверяет, есть ли еще события для загрузки"""
         try:
             script = """
             var scrollBlock = document.querySelector('div.scroll-area__view-port__default--J1yYl._vertical-overflow--MM_JO');
@@ -200,129 +305,55 @@ class FonBetParser:
             var scrollHeight = scrollBlock.scrollHeight;
             var clientHeight = scrollBlock.clientHeight;
 
-            if (currentScroll + clientHeight >= scrollHeight - 100) {
-                return false; // Достигнут конец
-            }
-
-            scrollBlock.scrollTop = currentScroll + 1500;
-            return true;
+            // Если мы близко к концу (осталось меньше 100px)
+            return (currentScroll + clientHeight) < (scrollHeight - 100);
             """
 
-            result = self.driver.execute_script(script)
-            time.sleep(3)  # Ждем загрузки новых событий
-
-            if result:
-                print("🔄 Загружены новые события")
-            else:
-                print("📜 Достигнут конец списка")
-
-            return result
-
+            return self.driver.execute_script(script)
         except Exception as e:
-            print(f"⚠️ Ошибка при загрузке новых событий: {e}")
+            print(f"❌ Ошибка при проверке доступности событий: {e}")
             return False
 
     def parse_bets(self):
-        """Основной метод парсинга ставок используя JavaScript подход"""
+        """Основной метод парсинга с пошаговой прокруткой"""
         print(f"🎯 Начинаем парсинг {self.max_events} самых свежих событий...")
 
-        # Сначала прокручиваем на самый верх
+        # Начинаем с самого верха
         self.scroll_to_top()
-        time.sleep(2)
+        time.sleep(3)
 
-        parsed_count = 0
-        load_attempts = 0
-        max_load_attempts = 3
+        consecutive_empty_scrolls = 0
+        max_empty_scrolls = 5
 
-        while parsed_count < self.max_events and load_attempts < max_load_attempts:
-            print(f"\n🔍 Поиск ставок (попытка загрузки {load_attempts + 1})...")
+        while len(self.data) < self.max_events and consecutive_empty_scrolls < max_empty_scrolls:
+            print(f"\n📊 Прогресс: {len(self.data)}/{self.max_events} событий")
 
-            # Получаем все номера купонов со страницы
-            coupon_numbers = self.get_coupon_numbers_from_page()
-            if not coupon_numbers:
-                print("❌ Не найдено ставок для парсинга")
-                if self.load_more_events():
-                    load_attempts += 1
-                    continue
-                else:
-                    break
+            # Парсим все видимые ставки
+            parsed_count = self.parse_visible_bets()
 
-            print(f"📋 Найдено {len(coupon_numbers)} ставок для обработки")
+            if parsed_count > 0:
+                consecutive_empty_scrolls = 0
+                print(f"✅ В этой области спарсено: {parsed_count} событий")
+            else:
+                consecutive_empty_scrolls += 1
+                print(f"⚠️ В видимой области нет новых событий (пустых прокруток: {consecutive_empty_scrolls})")
 
-            # Обрабатываем ставки по порядку
-            for coupon_number in coupon_numbers:
-                if parsed_count >= self.max_events:
-                    break
+            # Проверяем, есть ли еще события для загрузки
+            if not self.check_if_more_events_available():
+                print("📜 Достигнут конец списка событий")
+                break
 
-                if coupon_number in self.parsed_events:
-                    continue
-
-                print(f"\n📝 Обрабатываем ставку {parsed_count + 1}/{self.max_events}...")
-                print(f"🎫 Номер пари: {coupon_number}")
-
-                try:
-                    # Получаем основную информацию
-                    main_info = self.get_main_info_by_coupon(coupon_number)
-                    if not main_info:
-                        print(f"❌ Не удалось получить основную информацию для {coupon_number}")
-                        continue
-
-                    # Пропускаем ставки с результатом "Не рассчитано"
-                    if "Не рассчитано" in main_info.get('result', ''):
-                        print(f"⏳ Пропускаем ставку {coupon_number} - результат не рассчитан")
-                        self.parsed_events.add(coupon_number)
-                        continue
-
-                    print(f"✅ Основная информация получена для {coupon_number}")
-                    print(f"💰 Сумма ставки: {main_info.get('stake_amount', 'N/A')}")
-                    print(f"💰 Выигрыш: {main_info.get('win_amount', 'N/A')}")
-
-                    # Разворачиваем детали
-                    if self.expand_bet_by_coupon(coupon_number):
-                        # Получаем детальную информацию
-                        detail_info = self.get_expanded_details()
-
-                        if detail_info:
-                            # Объединяем основную и детальную информацию
-                            combined_info = {**main_info, **detail_info, 'expanded': True}
-                            self.data.append(combined_info)
-                            self.parsed_events.add(coupon_number)
-                            parsed_count += 1
-                            print(f"🎉 Парсинг завершен для ставки {coupon_number} ({parsed_count}/{self.max_events})")
-                        else:
-                            print(f"⚠️ Не удалось извлечь детали для {coupon_number}")
-                            # Сохраняем хотя бы основную информацию
-                            main_info['expanded'] = False
-                            self.data.append(main_info)
-                            self.parsed_events.add(coupon_number)
-                            parsed_count += 1
-                    else:
-                        print(f"⚠️ Не удалось развернуть детали для {coupon_number}")
-                        # Сохраняем хотя бы основную информацию
-                        main_info['expanded'] = False
-                        self.data.append(main_info)
-                        self.parsed_events.add(coupon_number)
-                        parsed_count += 1
-
-                    # Закрываем все открытые ставки
-                    self.close_all_expanded_bets()
-                    time.sleep(0.5)
-
-                except Exception as e:
-                    print(f"❌ Ошибка при парсинге ставки {coupon_number}: {e}")
-                    continue
-
-            # Если обработали все доступные ставки, но нужно еще
-            if parsed_count < self.max_events:
-                print(f"\n📜 Нужно больше событий ({parsed_count}/{self.max_events}), загружаем...")
-                if self.load_more_events():
-                    load_attempts += 1
-                    time.sleep(3)
-                else:
-                    print("📜 Больше событий загрузить не удалось")
+            # Прокручиваем дальше
+            if len(self.data) < self.max_events:
+                print("🔄 Прокручиваем для загрузки новых событий...")
+                if not self.scroll_step_by_step():
+                    print("❌ Не удалось прокрутить")
                     break
 
         print(f"\n✅ Парсинг завершен. Обработано событий: {len(self.data)}")
+
+        if len(self.data) < self.max_events:
+            print(f"⚠️ Запрошено {self.max_events}, но найдено только {len(self.data)} событий")
 
     def save_to_csv(self, filename="fon_bet_data.csv"):
         """Сохранение данных в CSV файл"""
@@ -330,23 +361,19 @@ class FonBetParser:
             print("❌ Нет данных для сохранения")
             return
 
-        # Обновляем поля для CSV с раздельными суммами
         fieldnames = [
             'coupon_number', 'time', 'pari_type', 'description', 'factor', 'result',
-            'stake_amount', 'win_amount',  # Раздельные поля для суммы ставки и выигрыша
-            'start_time', 'event', 'pari', 'detail_factor', 'score', 'detail_result', 'expanded'
+            'stake_amount', 'win_amount', 'start_time', 'event', 'pari',
+            'detail_factor', 'score', 'detail_result', 'expanded'
         ]
 
         file_exists = os.path.isfile(filename)
 
         try:
-            # Если файл существует, читаем его чтобы определить структуру
             if file_exists:
                 with open(filename, 'r', encoding='utf-8') as f:
                     first_line = f.readline().strip()
-                    # Если в существующем файле старая структура, создаем новый файл
                     if 'sum' in first_line and ('stake_amount' not in first_line or 'win_amount' not in first_line):
-                        # Создаем backup старого файла
                         backup_name = filename.replace('.csv', '_backup.csv')
                         os.rename(filename, backup_name)
                         print(f"💾 Создан backup старого файла: {backup_name}")
@@ -359,15 +386,9 @@ class FonBetParser:
                     writer.writeheader()
 
                 for row in self.data:
-                    # Создаем новую строку с правильной структурой
                     new_row = {}
                     for field in fieldnames:
-                        if field in ['stake_amount', 'win_amount']:
-                            # Для новых полей используем значения из данных
-                            new_row[field] = row.get(field, '')
-                        else:
-                            # Для старых полей копируем значения
-                            new_row[field] = row.get(field, '')
+                        new_row[field] = row.get(field, '')
                     writer.writerow(new_row)
 
             print(f"💾 Данные сохранены в файл: {filename}")
